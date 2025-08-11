@@ -219,6 +219,55 @@ class Subscription < ApplicationRecord
     save! if persisted?
   end
 
+  def vat_id_for(purchase)
+    return purchase.vat_id if purchase.respond_to?(:vat_id) && purchase.vat_id.present?
+    return purchase.tax_id if purchase.respond_to?(:tax_id) && purchase.tax_id.present?
+    if purchase.respond_to?(:tax_refund) && purchase.tax_refund&.respond_to?(:vat_id)
+      return purchase.tax_refund.vat_id
+    end
+    nil
+  end
+
+  def vat_id_valid?(vat_id)
+    VatValidationService.new(vat_id).process
+  rescue => e
+    Rails.logger.error("VAT validation failed for subscription #{id}: #{e.message}")
+    false
+  end
+
+  def elected_tax_country_for(purchase)
+    sti = purchase.respond_to?(:purchase_sales_tax_info) ? purchase.purchase_sales_tax_info : nil
+
+    elected = sti&.respond_to?(:elected_tax_country) ? sti.elected_tax_country : nil
+    return elected if elected.present?
+
+    sti_country = sti&.respond_to?(:country) ? sti.country : nil
+    return sti_country if sti_country.present?
+
+    purch_country = purchase.respond_to?(:country) ? purchase.country : nil
+    return purch_country if purch_country.present?
+
+    purchase.respond_to?(:ip_country) ? purchase.ip_country : nil
+  end
+
+  def seller_responsible_for_vat?(purchase)
+    country_input = elected_tax_country_for(purchase)
+
+    code =
+      ISO3166::Country.find_country_by_any_name(country_input)&.alpha2 ||
+      Compliance::Countries.find_by_name(country_input)&.alpha2 ||
+      country_input.to_s.upcase
+
+    return false if code.blank?
+
+    rate = ZipTaxRate
+             .where(country: code, state: nil, zip_code: nil)
+             .order(created_at: :desc)
+             .first
+
+    rate&.is_seller_responsible?
+  end
+
   def build_purchase(override_params: {}, from_failed_charge_email: false)
     perceived_price_cents = override_params.delete(:perceived_price_cents)
     perceived_price_cents ||= current_subscription_price_cents
@@ -263,6 +312,15 @@ class Subscription < ApplicationRecord
     purchase.affiliate = original_purchase.affiliate if original_purchase.affiliate.try(:eligible_for_credit?)
     purchase.is_upgrade_purchase = is_upgrade_purchase if is_upgrade_purchase
     get_vat_id_from_original_purchase(purchase)
+
+    # Reverse-charge VAT for subscription renewals when buyer has a valid VAT ID
+    if (vat = vat_id_for(purchase)).present? &&
+       vat_id_valid?(vat) &&
+       !seller_responsible_for_vat?(purchase)
+      purchase.tax_cents = 0
+      purchase.gumroad_tax_cents = 0 if purchase.respond_to?(:gumroad_tax_cents=)
+    end
+
     purchase
   end
 
@@ -455,6 +513,7 @@ class Subscription < ApplicationRecord
       new_purchase.perceived_price_cents = perceived_price_cents
       new_purchase.price_range = perceived_price_cents.present? ? perceived_price_cents / (link.single_unit_currency? ? 1 : 100.0) : nil
       new_purchase.business_vat_id = original_purchase.purchase_sales_tax_info&.business_vat_id
+      new_purchase.business_vat_id = effective_business_vat_id if new_purchase.business_vat_id.blank?
       new_purchase.quantity = new_quantity if new_quantity.present?
       original_purchase.purchase_custom_fields.each { new_purchase.purchase_custom_fields << _1.dup }
 
@@ -817,6 +876,22 @@ class Subscription < ApplicationRecord
     free_trial_ends_at <= Time.current
   end
 
+  def effective_business_vat_id
+    @effective_business_vat_id ||= begin
+       if original_purchase&.purchase_sales_tax_info&.business_vat_id.present?
+         return original_purchase.purchase_sales_tax_info.business_vat_id
+       end
+
+       scope = original_purchase&.refunds
+                 &.where("gumroad_tax_cents > 0")
+                 &.where("amount_cents = 0")
+                 &.reorder(id: :desc)
+
+       refund_with_id = scope&.detect { |r| r.business_vat_id.present? }
+       refund_with_id&.business_vat_id
+     end
+  end
+
   def free_trial_end_date_formatted
     return unless has_free_trial?
     free_trial_ends_at.to_fs(:formatted_date_full_month)
@@ -923,11 +998,8 @@ class Subscription < ApplicationRecord
     end
 
     def get_vat_id_from_original_purchase(purchase)
-      if original_purchase.purchase_sales_tax_info&.business_vat_id
-        purchase.business_vat_id = original_purchase.purchase_sales_tax_info.business_vat_id
-      elsif original_purchase.refunds.where("gumroad_tax_cents > 0").where("amount_cents = 0").exists?
-        purchase.business_vat_id = original_purchase.refunds.where("gumroad_tax_cents > 0").where("amount_cents = 0").first.business_vat_id
-      end
+      vat_id = effective_business_vat_id
+      purchase.business_vat_id = vat_id if vat_id.present?
     end
 
     def schedule_member_cancellation_workflow_jobs
