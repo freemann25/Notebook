@@ -46,6 +46,7 @@ const AccountDetailsSection = ({
   };
   errorFieldNames: Set<FormFieldName>;
   payoutMethod: PayoutMethod;
+  isLegalGuardianInformationRequired: boolean;
 }) => {
   const uid = React.useId();
 

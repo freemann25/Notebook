@@ -193,7 +193,28 @@ class Settings::PaymentsController < Sellers::BaseController
     end
 
     def update_user_compliance_info
-      result = UpdateUserComplianceInfo.new(compliance_params: params[:user], user: current_seller).process
+      # Handle both user params and user_compliance_info params for guardian information
+      compliance_params_to_use = params[:user_compliance_info].present? ? params[:user_compliance_info] : params[:user]
+      
+      # Filter out guardian params if user doesn't require guardian verification
+      unless user_requires_guardian_verification?
+        compliance_params_to_use = filter_out_guardian_params(compliance_params_to_use) if compliance_params_to_use.present?
+      end
+      
+      # Only validate guardian information if:
+      # 1. User is actually under 18, AND
+      # 2. Guardian parameters are present in the request
+      if compliance_params_to_use.present? && 
+         user_requires_guardian_verification? && 
+         has_guardian_params?(compliance_params_to_use)
+        validation_result = validate_guardian_params(compliance_params_to_use)
+        if validation_result
+          render json: { success: false, error_message: validation_result }
+          return false
+        end
+      end
+      
+      result = UpdateUserComplianceInfo.new(compliance_params: compliance_params_to_use, user: current_seller).process
 
       if result[:success]
         true
@@ -214,5 +235,68 @@ class Settings::PaymentsController < Sellers::BaseController
 
     def current_seller_policy
       [:settings, :payments, current_seller]
+    end
+
+    def has_guardian_params?(params_hash)
+      guardian_fields = %w[
+        guardian_first_name guardian_last_name guardian_email guardian_phone
+        guardian_street_address guardian_city guardian_state guardian_zip_code 
+        guardian_country guardian_dob_year guardian_dob_month guardian_dob_day
+        guardian_individual_tax_id guardian_stripe_tos_accepted guardian_stripe_processing_tos_accepted
+      ]
+      guardian_fields.any? { |field| params_hash[field].present? }
+    end
+
+    def validate_guardian_params(params_hash)
+      required_fields = %w[
+        guardian_first_name guardian_last_name guardian_email guardian_phone
+        guardian_street_address guardian_city guardian_state guardian_zip_code 
+        guardian_country guardian_dob_year guardian_dob_month guardian_dob_day
+      ]
+
+      missing_fields = required_fields.select { |field| params_hash[field].blank? }
+      return "Missing required guardian fields: #{missing_fields.join(', ')}" if missing_fields.any?
+
+      # Validate email format
+      email = params_hash[:guardian_email]
+      unless email =~ URI::MailTo::EMAIL_REGEXP
+        return "Guardian email must be a valid email address"
+      end
+
+      # Validate date of birth is realistic (guardian should be at least 18 years old)
+      year = params_hash[:guardian_dob_year].to_i
+      month = params_hash[:guardian_dob_month].to_i  
+      day = params_hash[:guardian_dob_day].to_i
+      
+      if year < 1900 || year > Date.current.year - 18
+        return "Guardian must be at least 18 years old"
+      end
+
+      # Validate TOS acceptance
+      unless params_hash[:guardian_stripe_tos_accepted] == true || params_hash[:guardian_stripe_tos_accepted] == "true"
+        return "Guardian must accept the terms of service"
+      end
+
+      nil # No validation errors
+    end
+
+    def user_requires_guardian_verification?
+      user_compliance_info = current_seller.alive_user_compliance_info
+      return false unless user_compliance_info&.birthday
+
+      user_compliance_info.birthday > 18.years.ago.to_date
+    end
+
+    def filter_out_guardian_params(params_hash)
+      return params_hash unless params_hash.respond_to?(:except)
+      
+      guardian_fields = %w[
+        guardian_first_name guardian_last_name guardian_email guardian_phone
+        guardian_street_address guardian_city guardian_state guardian_zip_code 
+        guardian_country guardian_dob_year guardian_dob_month guardian_dob_day
+        guardian_individual_tax_id guardian_stripe_tos_accepted guardian_stripe_processing_tos_accepted
+      ]
+      
+      params_hash.except(*guardian_fields)
     end
 end

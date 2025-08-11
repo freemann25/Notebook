@@ -9,7 +9,7 @@ import { SavedCreditCard } from "$app/parsers/card";
 import { SettingPage } from "$app/parsers/settings";
 import { formatPriceCentsWithCurrencySymbol, formatPriceCentsWithoutCurrencySymbol } from "$app/utils/currency";
 import { asyncVoid } from "$app/utils/promise";
-import { request, assertResponseError } from "$app/utils/request";
+import { assertResponseError, request } from "$app/utils/request";
 import { register } from "$app/utils/serverComponentUtil";
 
 import { Button } from "$app/components/Button";
@@ -19,6 +19,7 @@ import { showAlert } from "$app/components/server-components/Alert";
 import { CountrySelectionModal } from "$app/components/server-components/CountrySelectionModal";
 import { StripeConnectEmbeddedNotificationBanner } from "$app/components/server-components/PayoutPage/StripeConnectEmbeddedNotificationBanner";
 import { CreditCardForm } from "$app/components/server-components/Settings/CreditCardForm";
+import { LegalGuardianInformationRequiredBanner } from "$app/components/server-components/Settings/LegalGuardianInformationRequiredBanner";
 import { UpdateCountryConfirmationModal } from "$app/components/server-components/UpdateCountryConfirmationModal";
 import { Layout } from "$app/components/Settings/Layout";
 import AccountDetailsSection from "$app/components/Settings/PaymentsPage/AccountDetailsSection";
@@ -28,6 +29,7 @@ import BankAccountSection, {
   BankAccountDetails,
 } from "$app/components/Settings/PaymentsPage/BankAccountSection";
 import DebitCardSection from "$app/components/Settings/PaymentsPage/DebitCardSection";
+import LegalGuardianDetailsSections from "$app/components/Settings/PaymentsPage/LegalGuardianDetailsSections";
 import PayPalConnectSection, { PayPalConnect } from "$app/components/Settings/PaymentsPage/PayPalConnectSection";
 import PayPalEmailSection from "$app/components/Settings/PaymentsPage/PayPalEmailSection";
 import StripeConnectSection, { StripeConnect } from "$app/components/Settings/PaymentsPage/StripeConnectSection";
@@ -36,6 +38,7 @@ import { TypeSafeOptionSelect } from "$app/components/TypeSafeOptionSelect";
 import { useUserAgentInfo } from "$app/components/UserAgent";
 import { WithTooltip } from "$app/components/WithTooltip";
 
+import logopaypal from "$assets/images/brands/paypal.svg";
 import logo from "$assets/images/logo-g.svg";
 
 export type PayoutDebitCardData = { type: "saved" } | { type: "new"; element: StripeCardElement } | undefined;
@@ -50,6 +53,7 @@ export type User = {
   individual_tax_id_needed_countries: string[];
   individual_tax_id_entered: boolean;
   business_tax_id_entered: boolean;
+  guardian_individual_tax_id_entered: boolean;
   requires_credit_card: boolean;
   can_connect_stripe: boolean;
   is_charged_paypal_payout_fee: boolean;
@@ -97,7 +101,33 @@ export type ComplianceInfo = {
   business_building_number?: string | null;
   business_street_address_kanji?: string | null;
   business_street_address_kana?: string | null;
+  guardian_first_name?: string | null;
+  guardian_last_name?: string | null;
+  guardian_email?: string | null;
+  guardian_phone?: string | null;
+  guardian_street_address?: string | null;
+  guardian_city?: string | null;
+  guardian_state?: string | null;
+  guardian_country?: string | null;
+  guardian_zip_code?: string | null;
+  guardian_dob_month?: number | null;
+  guardian_dob_day?: number | null;
+  guardian_dob_year?: number | null;
+  guardian_individual_tax_id?: string | null;
+  guardian_stripe_tos_accepted?: boolean | null;
+  guardian_stripe_processing_tos_accepted?: boolean | null;
+  guardian_job_title?: string | null;
+  guardian_first_name_kanji?: string | null;
+  guardian_last_name_kanji?: string | null;
+  guardian_first_name_kana?: string | null;
+  guardian_last_name_kana?: string | null;
+  guardian_building_number?: string | null;
+  guardian_street_address_kanji?: string | null;
+  guardian_street_address_kana?: string | null;
+  guardian_nationality?: string | null;
 };
+
+export type GuardianVerificationState = "not_required" | "requires_input" | "pending" | "verified";
 
 type Props = {
   settings_pages: SettingPage[];
@@ -149,6 +179,8 @@ type Props = {
   minimum_payout_threshold_cents: number;
   payout_frequency: PayoutFrequency;
   payout_frequency_daily_supported: boolean;
+  user_under_18: boolean;
+  guardian_verification_state: GuardianVerificationState;
 };
 
 export type PayoutMethod = "bank" | "card" | "paypal" | "stripe";
@@ -186,6 +218,20 @@ export type FormFieldName =
   | "business_phone"
   | "job_title"
   | "business_tax_id"
+  | "guardian_first_name"
+  | "guardian_last_name"
+  | "guardian_email"
+  | "guardian_phone"
+  | "guardian_street_address"
+  | "guardian_city"
+  | "guardian_state"
+  | "guardian_zip_code"
+  | "guardian_dob_month"
+  | "guardian_dob_day"
+  | "guardian_dob_year"
+  | "guardian_individual_tax_id"
+  | "guardian_stripe_tos_accepted"
+  | "guardian_stripe_processing_tos_accepted"
   | "routing_number"
   | "transit_number"
   | "institution_number"
@@ -821,6 +867,9 @@ const PaymentsPage = (props: Props) => {
       ) : null}
       <form ref={formRef}>
         <section>
+          {props.user_under_18 && props.guardian_verification_state !== "not_required" ? (
+            <LegalGuardianInformationRequiredBanner status={props.guardian_verification_state} />
+          ) : null}
           <header>
             <h2>Verification</h2>
           </header>
@@ -993,7 +1042,7 @@ const PaymentsPage = (props: Props) => {
                 onClick={() => updatePayoutMethod("paypal")}
                 disabled={props.is_form_disabled}
               >
-                <Icon name="shop-window" />
+                <img src={logopaypal} alt="PayPal" className="mr-2 inline-block h-5 w-5 align-middle" />
                 <div>
                   <h4>PayPal</h4>
                 </div>
@@ -1063,6 +1112,7 @@ const PaymentsPage = (props: Props) => {
                 states={props.states}
                 errorFieldNames={errorFieldNames}
                 payoutMethod={selectedPayoutMethod}
+                isLegalGuardianInformationRequired={props.guardian_verification_state !== "not_required"}
               />
             ) : (
               <StripeConnectSection
@@ -1073,6 +1123,27 @@ const PaymentsPage = (props: Props) => {
             )}
           </section>
         </section>
+        {props.user_under_18 && props.guardian_verification_state !== "not_required" ? (
+          <section>
+            <header>
+              <h2>Legal guardian’s details</h2>
+              <div>
+                <a data-helper-prompt="I have a question about my payout settings?">
+                  Because you're under 18, we need to verify your legal guardian's details to enable payments.
+                </a>
+              </div>
+            </header>
+            <LegalGuardianDetailsSections
+              user={props.user}
+              complianceInfo={complianceInfo}
+              updateComplianceInfo={updateComplianceInfo}
+              isFormDisabled={props.is_form_disabled}
+              countries={props.countries}
+              states={props.states}
+              errorFieldNames={errorFieldNames}
+            />
+          </section>
+        ) : null}
         {props.paypal_connect.allow_paypal_connect ? (
           <PayPalConnectSection
             paypalConnect={props.paypal_connect}

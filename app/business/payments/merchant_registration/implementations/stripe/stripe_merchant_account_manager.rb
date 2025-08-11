@@ -78,6 +78,14 @@ module StripeMerchantAccountManager
       Stripe::Account.create_person(stripe_account.id, person_params)
     end
 
+    # Create guardian person if user is under 18
+    if user_under_18?(user_compliance_info)
+      guardian_params = guardian_person_hash(user_compliance_info, passphrase)
+      if guardian_params
+        Stripe::Account.create_person(stripe_account.id, guardian_params)
+      end
+    end
+
     # We need to update with empty full_name_aliases here as setting full_name_aliases is mandatory for Singapore accounts.
     # It is a property on the `person` entity associated with the Stripe::Account.
     # Ref: https://stripe.com/docs/api/persons/object#person_object-full_name_aliases
@@ -186,10 +194,20 @@ module StripeMerchantAccountManager
     capabilities = capabilities.map(&:to_sym) | stripe_account.capabilities.keys
     diff_attributes[:capabilities] = capabilities.index_with { |capability| { requested: true } }
 
-    Stripe::Account.update(stripe_account.id, diff_attributes)
+    begin
+      Stripe::Account.update(stripe_account.id, diff_attributes)
+    rescue Stripe::InvalidRequestError => e
+      Bugsnag.notify(e)
+      raise
+    end
 
     if user_compliance_info.is_business?
       update_person(user, stripe_account, last_user_compliance_info&.external_id, passphrase)
+    end
+
+    # Add guardian person update logic
+    if user_under_18?(user_compliance_info)
+      update_guardian_person(user, stripe_account, last_user_compliance_info&.external_id, passphrase)
     end
   end
 
@@ -216,6 +234,51 @@ module StripeMerchantAccountManager
     end
 
     Stripe::Account.update_person(stripe_account.id, stripe_person.id, diff_attributes)
+  end
+
+  def self.update_guardian_person(user, stripe_account, last_user_compliance_info_id, passphrase)
+    # Find guardian person (legal_guardian: true)
+    stripe_persons = Stripe::Account.list_persons(stripe_account.id)["data"]
+    guardian_person = stripe_persons.find { |person| person["relationship"]&.[]("legal_guardian") }
+
+    last_user_compliance_info = UserComplianceInfo.find_by_external_id(last_user_compliance_info_id)
+    user_compliance_info = user.alive_user_compliance_info
+
+    current_attributes = guardian_person_hash(user_compliance_info, passphrase)
+    return unless current_attributes
+
+    if guardian_person
+      # Update existing guardian person
+      diff_attributes = current_attributes
+      last_attributes = guardian_person_hash(last_user_compliance_info, passphrase)
+
+      if last_attributes
+        last_attributes[:email] = nil
+        last_attributes[:phone] = nil
+        diff_attributes = get_diff_attributes(current_attributes, last_attributes)
+      end
+
+      # If we have a full SSN, don't send the last 4 digits at the same time. If the last 4 digits are from a previous
+      # compliance info and don't match the new full SSN, this will result in an invalid request.
+      # Also, if we're sending id_number, we should not send ssn_last_4 regardless of what the diff shows
+      if diff_attributes[:id_number].present?
+        diff_attributes.delete(:ssn_last_4)
+      elsif diff_attributes[:ssn_last_4].present? && current_attributes[:id_number].present?
+        # If current attributes has id_number but diff wants to send ssn_last_4, prioritize id_number
+        diff_attributes.delete(:ssn_last_4)
+        diff_attributes[:id_number] = current_attributes[:id_number]
+      end
+
+      if diff_attributes[:dob].present?
+        # Re-add the full DOB field if any part of it is being kept
+        diff_attributes[:dob] = current_attributes[:dob]
+      end
+
+      Stripe::Account.update_person(stripe_account.id, guardian_person.id, diff_attributes)
+    else
+      # Create new guardian person if it doesn't exist
+      Stripe::Account.create_person(stripe_account.id, current_attributes)
+    end
   end
 
   def self.get_diff_attributes(current_attributes, last_attributes)
@@ -560,6 +623,8 @@ module StripeMerchantAccountManager
       handle_stripe_event_account_deauthorized(stripe_event)
     when "capability.updated"
       handle_stripe_event_capability_updated(stripe_event)
+    when "person.updated"
+      handle_stripe_event_person_updated(stripe_event)
     end
   end
 
@@ -693,6 +758,15 @@ module StripeMerchantAccountManager
       end
     end
 
+    # Handle legal_guardian.* fields separately for guardian compliance info requests
+    legal_guardian_fields_needed = [requirements["currently_due"], requirements["eventually_due"], requirements["past_due"],
+                                    future_requirements["currently_due"], future_requirements["past_due"]].compact.reduce([], :+).uniq
+    legal_guardian_fields_needed = legal_guardian_fields_needed.select { |field| field.start_with?("legal_guardian.") }
+
+    unless legal_guardian_fields_needed.empty?
+      handle_legal_guardian_requirements(stripe_event_id, legal_guardian_fields_needed, user, requirements_due_at)
+    end
+
     user.user_compliance_info_requests.requested.find_each do |user_compliance_info|
       still_needed = fields_needed.map { |name_and_options| name_and_options[0] }.include?(user_compliance_info.field_needed)
       still_needed ||= stripe_risk_fields_needed.include?(user_compliance_info.field_needed)
@@ -814,5 +888,260 @@ module StripeMerchantAccountManager
     return unless user_has_stripe_connect_merchant_account?(bank_account.user)
 
     update_bank_account(bank_account.user, passphrase: GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD"))
+  end
+
+  def self.guardian_person_hash(user_compliance_info, passphrase)
+    return nil unless user_compliance_info &&
+                      (user_compliance_info.guardian_first_name.present? || user_compliance_info.guardian_last_name.present?)
+
+    guardian_tax_id = user_compliance_info.guardian_individual_tax_id&.decrypt(passphrase)
+
+    hash = {
+      first_name: user_compliance_info.guardian_first_name,
+      last_name: user_compliance_info.guardian_last_name,
+      email: user_compliance_info.guardian_email,
+      phone: user_compliance_info.guardian_phone,
+      dob: {
+        day: user_compliance_info.guardian_birthday.try(:day),
+        month: user_compliance_info.guardian_birthday.try(:month),
+        year: user_compliance_info.guardian_birthday.try(:year)
+      },
+      relationship: {
+        legal_guardian: true
+      }
+    }
+
+    # Add additional TOS acceptances if guardian has accepted
+    if user_compliance_info.guardian_stripe_tos_accepted
+      hash[:additional_tos_acceptances] = {
+        account: {
+          date: Time.current.to_i,
+          ip: "0.0.0.0"
+        }
+      }
+    end
+
+    guardian_country = user_compliance_info.guardian_country_code || user_compliance_info.country_code
+
+    if guardian_country == Compliance::Countries::CAN.alpha2
+      hash.deep_merge!(relationship: { legal_guardian: true, title: user_compliance_info.guardian_job_title.presence || DEFAULT_RELATIONSHIP_TITLE })
+    end
+
+    if guardian_country == Compliance::Countries::JPN.alpha2
+      hash.deep_merge!({
+                         first_name_kanji: user_compliance_info.guardian_first_name_kanji,
+                         last_name_kanji: user_compliance_info.guardian_last_name_kanji,
+                         first_name_kana: user_compliance_info.guardian_first_name_kana,
+                         last_name_kana: user_compliance_info.guardian_last_name_kana,
+                         address_kanji: {
+                           line1: user_compliance_info.guardian_building_number,
+                           line2: user_compliance_info.guardian_street_address_kanji,
+                           postal_code: user_compliance_info.guardian_zip_code
+                         },
+                         address_kana: {
+                           line1: user_compliance_info.guardian_building_number,
+                           line2: user_compliance_info.guardian_street_address_kana,
+                           postal_code: user_compliance_info.guardian_zip_code
+                         }
+                       })
+    else
+      hash.deep_merge!({
+                         address: {
+                           line1: user_compliance_info.guardian_street_address,
+                           line2: nil,
+                           city: user_compliance_info.guardian_city,
+                           state: user_compliance_info.guardian_state,
+                           postal_code: user_compliance_info.guardian_zip_code,
+                           country: guardian_country
+                         }
+                       })
+    end
+
+    # For US accounts, only submit the Guardian Tax ID if it's longer than four digits, otherwise the field contains the SSN Last 4.
+    # For non-US accounts, always submit the Guardian Tax ID.
+    if guardian_tax_id && (guardian_country != Compliance::Countries::USA.alpha2 || guardian_tax_id.length > 4)
+      hash.deep_merge!(id_number: guardian_tax_id)
+    end
+
+    # For US accounts, only submit the SSN Last 4 if we have enough digits in the Tax ID to get the last 4.
+    # For non-US accounts, never submit this field, it is for US accounts only.
+    if guardian_country == Compliance::Countries::USA.alpha2 && guardian_tax_id && guardian_tax_id.length == 4
+      hash.deep_merge!(ssn_last_4: guardian_tax_id.last(4))
+    end
+
+    if [Compliance::Countries::ARE.alpha2,
+        Compliance::Countries::SGP.alpha2,
+        Compliance::Countries::BGD.alpha2,
+        Compliance::Countries::PAK.alpha2].include?(guardian_country)
+      hash.deep_merge!(nationality: user_compliance_info.guardian_nationality)
+    end
+
+    hash.deep_values_strip!
+  end
+
+  def self.user_under_18?(user_compliance_info)
+    return false unless user_compliance_info&.birthday
+
+    user_compliance_info.birthday > 18.years.ago.to_date
+  end
+
+  def self.handle_guardian_stripe_info_requirements(stripe_event_id, stripe_account, user)
+    stripe_persons = Stripe::Account.list_persons(stripe_account.id)["data"]
+    guardian_person = stripe_persons.find { |person| person["relationship"]&.[]("legal_guardian") }
+
+    return unless guardian_person
+
+    requirements = stripe_account["requirements"] || {}
+    future_requirements = stripe_account["future_requirements"] || {}
+
+    all_required_fields = [
+      requirements["currently_due"],
+      requirements["eventually_due"],
+      requirements["past_due"],
+      future_requirements["currently_due"],
+      future_requirements["past_due"]
+    ].compact.flatten.uniq
+
+    guardian_person_id = guardian_person["id"]
+    guardian_fields_needed = all_required_fields.select { |field| field.start_with?("person_#{guardian_person_id}.") }
+
+    guardian_fields_needed.each do |stripe_field|
+      mapped_field = map_stripe_guardian_field_to_internal_field(stripe_field, guardian_person_id)
+      next unless mapped_field
+
+      unless user.guardian_compliance_info_requests.requested.where(field_needed: mapped_field).exists?
+        user.guardian_compliance_info_requests.create!(
+          field_needed: mapped_field,
+          guardian_person_id: guardian_person_id,
+          stripe_event_id: stripe_event_id,
+          due_at: (Time.zone.at(requirements["current_deadline"]) if requirements["current_deadline"])
+        )
+      end
+    end
+
+    # Send email if new guardian requests were created
+    if user.guardian_compliance_info_requests.requested.present?
+      ContactingCreatorMailer.guardian_kyc_needed(user.id).deliver_later(queue: "critical")
+    end
+  end
+
+  def self.handle_legal_guardian_requirements(stripe_event_id, legal_guardian_fields_needed, user, requirements_due_at)
+    # Map Stripe legal_guardian fields to internal guardian fields
+    guardian_field_mappings = {
+      "legal_guardian.first_name" => "guardian_first_name",
+      "legal_guardian.last_name" => "guardian_last_name",
+      "legal_guardian.address.line1" => "guardian_street_address",
+      "legal_guardian.address.city" => "guardian_city",
+      "legal_guardian.address.state" => "guardian_state",
+      "legal_guardian.address.postal_code" => "guardian_zip_code",
+      "legal_guardian.dob.day" => "guardian_dob_day",
+      "legal_guardian.dob.month" => "guardian_dob_month",
+      "legal_guardian.dob.year" => "guardian_dob_year",
+      "legal_guardian.ssn_last_4" => "guardian_individual_tax_id",
+      "legal_guardian.additional_tos_acceptances.account.date" => "guardian_stripe_tos_accepted",
+      "legal_guardian.additional_tos_acceptances.account.ip" => "guardian_stripe_tos_accepted"
+    }
+
+    new_guardian_requests = []
+
+    legal_guardian_fields_needed.each do |stripe_field|
+      internal_field = guardian_field_mappings[stripe_field]
+      next unless internal_field
+
+      # Check if request already exists
+      unless user.guardian_compliance_info_requests.requested.where(field_needed: internal_field).exists?
+        guardian_request = user.guardian_compliance_info_requests.create!(
+          field_needed: internal_field,
+          stripe_event_id: stripe_event_id,
+          due_at: requirements_due_at
+        )
+        new_guardian_requests << guardian_request
+      end
+    end
+
+    # Send email if new guardian requests were created
+    if new_guardian_requests.any?
+      ContactingCreatorMailer.guardian_kyc_needed(user.id).deliver_later(queue: "critical")
+    end
+  end
+
+  def self.map_stripe_guardian_field_to_internal_field(stripe_field, guardian_person_id)
+    # Convert person_XXXX.first_name to guardian_first_name
+    internal_field = stripe_field.gsub(/^person_#{guardian_person_id}\./, "guardian_")
+
+    # Map common Stripe fields to internal fields
+    field_mapping = {
+      "guardian_first_name" => GuardianComplianceInfoFields::Guardian::FIRST_NAME,
+      "guardian_last_name" => GuardianComplianceInfoFields::Guardian::LAST_NAME,
+      "guardian_email" => GuardianComplianceInfoFields::Guardian::EMAIL,
+      "guardian_phone" => GuardianComplianceInfoFields::Guardian::PHONE,
+      "guardian_dob.day" => GuardianComplianceInfoFields::Guardian::DATE_OF_BIRTH,
+      "guardian_dob.month" => GuardianComplianceInfoFields::Guardian::DATE_OF_BIRTH,
+      "guardian_dob.year" => GuardianComplianceInfoFields::Guardian::DATE_OF_BIRTH,
+      "guardian_id_number" => GuardianComplianceInfoFields::Guardian::TAX_ID,
+      "guardian_address.line1" => GuardianComplianceInfoFields::Guardian::Address::STREET,
+      "guardian_address.city" => GuardianComplianceInfoFields::Guardian::Address::CITY,
+      "guardian_address.state" => GuardianComplianceInfoFields::Guardian::Address::STATE,
+      "guardian_address.postal_code" => GuardianComplianceInfoFields::Guardian::Address::ZIP_CODE,
+      "guardian_address.country" => GuardianComplianceInfoFields::Guardian::Address::COUNTRY,
+      "guardian_verification.document" => GuardianComplianceInfoFields::Guardian::STRIPE_IDENTITY_DOCUMENT_ID,
+      "guardian_verification.additional_document" => GuardianComplianceInfoFields::Guardian::STRIPE_ADDITIONAL_DOCUMENT_ID
+    }
+
+    field_mapping[internal_field]
+  end
+
+  def self.handle_stripe_event_person_updated(stripe_event)
+    stripe_event_id = stripe_event["id"]
+    stripe_person = stripe_event["data"]["object"]
+    raise "Stripe Event #{stripe_event_id} does not contain a 'person' object." if stripe_person["object"] != "person"
+
+    # Only handle legal guardian persons
+    return unless stripe_person["relationship"]&.[]("legal_guardian") == true
+
+    stripe_account_id = stripe_person["account"]
+    merchant_account = MerchantAccount.where(charge_processor_id: StripeChargeProcessor.charge_processor_id,
+                                             charge_processor_merchant_id: stripe_account_id).last
+    return unless merchant_account&.alive?
+
+    user = merchant_account.user
+    return unless user.account_active?
+
+    # Check if guardian verification status changed to verified
+    verification_status = stripe_person["verification"]["status"]
+    if verification_status == "verified"
+      handle_guardian_verification_success(stripe_event_id, stripe_person, user)
+    end
+  end
+
+  def self.handle_guardian_verification_success(stripe_event_id, stripe_person, user)
+    guardian_person_id = stripe_person["id"]
+
+    # Mark all guardian compliance info requests as provided for this guardian person
+    user.guardian_compliance_info_requests.requested.where(guardian_person_id: guardian_person_id).find_each do |request|
+      request.mark_provided!
+    end
+
+    # Also mark requests that don't have a specific guardian_person_id (from legal_guardian.* requirements)
+    # These are created by handle_legal_guardian_requirements method
+    requirements = stripe_person["requirements"] || {}
+    future_requirements = stripe_person["future_requirements"] || {}
+
+    all_required_fields = [
+      requirements["currently_due"],
+      requirements["eventually_due"],
+      requirements["past_due"],
+      future_requirements["currently_due"],
+      future_requirements["past_due"]
+    ].compact.flatten.uniq
+
+    # If no fields are required anymore, mark all guardian requests as provided
+    guardian_fields_still_needed = all_required_fields.select do |field|
+      field.start_with?("person_#{guardian_person_id}.") || field.start_with?("legal_guardian.")
+    end
+
+    if guardian_fields_still_needed.empty?
+      user.guardian_compliance_info_requests.requested.find_each(&:mark_provided!)
+    end
   end
 end

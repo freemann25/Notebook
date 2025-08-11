@@ -225,6 +225,8 @@ class SettingsPresenter
       minimum_payout_threshold_cents: seller.minimum_payout_threshold_cents,
       payout_frequency: seller.payout_frequency,
       payout_frequency_daily_supported: seller.instant_payouts_supported?,
+      user_under_18: user_under_18?(user_compliance_info),
+      guardian_verification_state: guardian_verification_state,
     }
   end
 
@@ -241,6 +243,42 @@ class SettingsPresenter
       fine_print: seller.refund_policy.fine_print,
       fine_print_enabled: seller.refund_policy.fine_print.present?,
     }
+  end
+
+  def guardian_verification_state
+    return "not_required" unless seller.stripe_account.present? && Pundit.policy!(pundit_user, [:settings, :payments, seller]).update?
+
+    user_compliance_info = seller.alive_user_compliance_info
+    
+    # Return not_required if user is 18 or older
+    return "not_required" unless user_under_18?(user_compliance_info)
+
+    guardian_requests = seller.guardian_compliance_info_requests
+
+    # Check if user has submitted all required guardian information
+    has_submitted_guardian_info = user_compliance_info.present? && (
+      user_compliance_info.guardian_first_name.present? &&
+      user_compliance_info.guardian_last_name.present? &&
+      user_compliance_info.guardian_email.present? &&
+      user_compliance_info.guardian_phone.present? &&
+      user_compliance_info.guardian_street_address.present? &&
+      user_compliance_info.guardian_city.present? &&
+      user_compliance_info.guardian_state.present? &&
+      user_compliance_info.guardian_zip_code.present? &&
+      user_compliance_info.guardian_country.present? &&
+      guardian_date_complete?(user_compliance_info) &&
+      user_compliance_info.guardian_individual_tax_id.present?
+    )
+
+    if guardian_requests.empty? || !has_submitted_guardian_info
+      "requires_input"
+    elsif guardian_requests.requested.present?
+      "pending"
+    elsif guardian_requests.provided.present? && guardian_requests.requested.blank?
+      "verified"
+    else
+      "requires_input"
+    end
   end
 
   private
@@ -274,10 +312,11 @@ class SettingsPresenter
                                              Compliance::Countries::PAK.alpha2],
         individual_tax_id_entered: user_compliance_info.individual_tax_id.present?,
         business_tax_id_entered: user_compliance_info.business_tax_id.present?,
+        guardian_individual_tax_id_entered: user_compliance_info.guardian_individual_tax_id.present?,
         requires_credit_card: seller.requires_credit_card?,
         can_connect_stripe: seller.can_connect_stripe?,
         is_charged_paypal_payout_fee: seller.charge_paypal_payout_fee?,
-        joined_at: seller.created_at.iso8601
+        joined_at: seller.created_at.iso8601,
       }
     end
 
@@ -317,6 +356,20 @@ class SettingsPresenter
         dob_month: user_compliance_info.birthday.try(:month).to_i,
         dob_day: user_compliance_info.birthday.try(:day).to_i,
         dob_year: user_compliance_info.birthday.try(:year).to_i,
+        guardian_first_name: user_compliance_info.guardian_first_name,
+        guardian_last_name: user_compliance_info.guardian_last_name,
+        guardian_email: user_compliance_info.guardian_email,
+        guardian_phone: user_compliance_info.guardian_phone,
+        guardian_street_address: user_compliance_info.guardian_street_address,
+        guardian_city: user_compliance_info.guardian_city,
+        guardian_state: user_compliance_info.guardian_state,
+        guardian_country: user_compliance_info.guardian_country_code || user_compliance_info.country_code,
+        guardian_zip_code: user_compliance_info.guardian_zip_code,
+        guardian_dob_month: user_compliance_info.guardian_birthday.try(:month).to_i,
+        guardian_dob_day: user_compliance_info.guardian_birthday.try(:day).to_i,
+        guardian_dob_year: user_compliance_info.guardian_birthday.try(:year).to_i,
+        guardian_stripe_tos_accepted: user_compliance_info.guardian_stripe_tos_accepted,
+        guardian_stripe_processing_tos_accepted: user_compliance_info.guardian_stripe_processing_tos_accepted,
       }
     end
 
@@ -423,4 +476,24 @@ class SettingsPresenter
         }
       end
     end
+
+    def user_under_18?(user_compliance_info)
+      return false unless user_compliance_info&.birthday
+
+      user_compliance_info.birthday > 18.years.ago.to_date
+    end
+
+    def guardian_date_complete?(user_compliance_info)
+      return false unless user_compliance_info
+      
+      day = user_compliance_info.guardian_dob_day
+      month = user_compliance_info.guardian_dob_month
+      year = user_compliance_info.guardian_dob_year
+      
+      # All components must be present and greater than 0
+      day.present? && day.to_i > 0 &&
+      month.present? && month.to_i > 0 &&
+      year.present? && year.to_i > 0
+    end
+
 end
