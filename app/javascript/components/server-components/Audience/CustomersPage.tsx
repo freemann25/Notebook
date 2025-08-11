@@ -417,6 +417,11 @@ const CustomersPage = ({
               >
                 Download
               </NavigationButton>
+              {count > 2000 && (
+                <div style={{ marginTop: "0.5rem", color: "#666" }}>
+                  Exports over 2,000 rows will be processed in the background and emailed to you.
+                </div>
+              )}
             </div>
           </Popover>
         </div>
