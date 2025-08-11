@@ -765,5 +765,20 @@ describe SettingsPresenter do
         expect(presenter.payments_props[:user][:can_connect_stripe]).to eq(true)
       end
     end
+
+    context "when testing with different pundit_user types" do
+      let(:test_seller) { create(:named_seller) }
+      let(:test_pundit_user) { SellerContext.new(user: test_seller, seller: test_seller) }
+      let(:test_presenter) { described_class.new(pundit_user: test_pundit_user) }
+
+      it "exposes pause flags for payments page props" do
+        allow(test_seller).to receive(:payouts_paused_internally?).and_return(true)
+        allow(test_seller).to receive(:payouts_paused_by_user?).and_return(false)
+
+        props = test_presenter.payments_props
+        expect(props[:payouts_paused_internally]).to eq(true)
+        expect(props[:payouts_paused_by_user]).to eq(false)
+      end
+    end
   end
 end

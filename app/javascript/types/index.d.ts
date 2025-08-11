@@ -30,3 +30,5 @@ declare namespace React {
 }
 
 declare const SSR: boolean;
+
+declare const Routes: Record<string, any>;

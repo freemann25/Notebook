@@ -697,6 +697,8 @@ const BalancePage = ({
   ) : null;
 
   const bulkExportAction = loggedInUser.policies.balance.export ? <ExportPayoutsPopover /> : null;
+  const failedPayoutNote = next_payout_period_data?.payout_note ?? null;
+  const hasFailedPayoutNote = typeof failedPayoutNote === "string" && failedPayoutNote.toLowerCase().includes("failed");
 
   return (
     <main>
@@ -710,6 +712,14 @@ const BalancePage = ({
         ) : null}
       </header>
       <div style={{ display: "grid", gap: "var(--spacer-7)" }}>
+        {hasFailedPayoutNote ? (
+          <div className="danger" role="alert" data-testid="payout-failure-banner">
+            <p>
+              <strong>A recent payout attempt failed.</strong>
+            </p>
+            <p>{failedPayoutNote}</p>
+          </div>
+        ) : null}
         {!instant_payout ? (
           show_instant_payouts_notice ? (
             <div className="info" role="status">
