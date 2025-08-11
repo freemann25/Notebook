@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2025_04_25_212934) do
+ActiveRecord::Schema[7.1].define(version: 2025_08_10_171128) do
   create_table "active_storage_attachments", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "name", limit: 191, null: false
     t.string "record_type", limit: 191, null: false
@@ -411,6 +411,7 @@ ActiveRecord::Schema[7.1].define(version: 2025_04_25_212934) do
     t.datetime "call_start_time"
     t.json "accepted_offer_details"
     t.boolean "pay_in_installments", default: false, null: false
+    t.integer "fixed_duration_months"
     t.index ["cart_id", "product_id", "deleted_at"], name: "index_cart_products_on_cart_id_and_product_id_and_deleted_at", unique: true
     t.index ["cart_id"], name: "index_cart_products_on_cart_id"
     t.index ["product_id"], name: "index_cart_products_on_product_id"
@@ -1352,6 +1353,8 @@ ActiveRecord::Schema[7.1].define(version: 2025_04_25_212934) do
     t.integer "flags", default: 0, null: false
     t.integer "variant_id"
     t.integer "suggested_price_cents"
+    t.integer "fixed_duration_months"
+    t.index ["fixed_duration_months"], name: "index_prices_on_fixed_duration_months"
     t.index ["link_id"], name: "index_prices_on_link_id"
     t.index ["variant_id"], name: "index_prices_on_variant_id"
   end

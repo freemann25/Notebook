@@ -30,7 +30,12 @@ import {
 import { formatCallDate } from "$app/utils/date";
 import { applyOfferCodeToCents } from "$app/utils/offer-code";
 import { formatInstallmentPaymentSchedule } from "$app/utils/price";
-import { recurrenceNames, recurrenceLabels, RecurrenceId } from "$app/utils/recurringPricing";
+import {
+  recurrenceNames,
+  recurrenceLabels,
+  formatFixedDurationPricing,
+  RecurrenceId,
+} from "$app/utils/recurringPricing";
 
 import { Breaklines } from "$app/components/Breaklines";
 import { Button } from "$app/components/Button";
@@ -99,7 +104,11 @@ export type Option = {
   price_difference_cents: number | null;
   recurrence_price_values:
     | {
-        [key in RecurrenceId]?: { price_cents: number; suggested_price_cents: number | null };
+        [key in RecurrenceId]?: {
+          price_cents: number;
+          suggested_price_cents: number | null;
+          fixed_duration_months?: number | null;
+        };
       }
     | null;
   is_pwyw: boolean;
@@ -193,6 +202,23 @@ export const computeOptionPrice = (option: Option, selectedRecurrence: Recurrenc
   (selectedRecurrence !== null ? (option.recurrence_price_values?.[selectedRecurrence]?.price_cents ?? 0) : 0) +
   (option.price_difference_cents ?? 0);
 
+const getRecurrenceText = (recurrence: string): string => {
+  switch (recurrence) {
+    case "monthly":
+      return "month";
+    case "yearly":
+      return "year";
+    case "quarterly":
+      return "quarter";
+    case "biannually":
+      return "6 months";
+    case "every_two_years":
+      return "2 years";
+    default:
+      return "period";
+  }
+};
+
 export const OptionRadioButton = ({
   disabled,
   selected,
@@ -206,6 +232,7 @@ export const OptionRadioButton = ({
   status,
   discount,
   recurrence,
+  fixedDurationMonths,
   product,
   hidePrice,
 }: {
@@ -221,6 +248,7 @@ export const OptionRadioButton = ({
   status?: string | undefined;
   discount: Discount | null;
   recurrence?: RecurrenceId | null;
+  fixedDurationMonths?: number | null;
   product: Product;
   hidePrice?: boolean | undefined;
 }) => {
@@ -245,16 +273,34 @@ export const OptionRadioButton = ({
       ) : null}
       {hidePrice ? null : (
         <div className="pill">
-          {discountedPriceCents < priceCents ? (
+          {fixedDurationMonths && recurrence ? (
             <>
-              <s>{formatPriceCentsWithCurrencySymbol(currencyCode, priceCents, { symbolFormat: "long" })}</s>{" "}
+              {formatFixedDurationPricing(fixedDurationMonths)}{" "}
+              {discountedPriceCents < priceCents ? (
+                <>
+                  <s>{formatPriceCentsWithCurrencySymbol(currencyCode, priceCents, { symbolFormat: "long" })}</s>{" "}
+                </>
+              ) : null}
+              {formatPriceCentsWithCurrencySymbol(currencyCode, discountedPriceCents, {
+                symbolFormat: "long",
+              })}
+              /{getRecurrenceText(recurrence)}
+              {isPWYW ? "+" : null}
             </>
-          ) : null}
-          {formatPriceCentsWithCurrencySymbol(currencyCode, discountedPriceCents, {
-            symbolFormat: "long",
-          })}
-          {isPWYW ? "+" : null}
-          {recurrence ? ` ${recurrenceLabels[recurrence]}` : null}
+          ) : (
+            <>
+              {discountedPriceCents < priceCents ? (
+                <>
+                  <s>{formatPriceCentsWithCurrencySymbol(currencyCode, priceCents, { symbolFormat: "long" })}</s>{" "}
+                </>
+              ) : null}
+              {formatPriceCentsWithCurrencySymbol(currencyCode, discountedPriceCents, {
+                symbolFormat: "long",
+              })}
+              {isPWYW ? "+" : null}
+              {recurrence ? ` ${recurrenceLabels[recurrence]}` : null}
+            </>
+          )}
           <div itemProp="price" hidden>
             {formatPriceCentsWithoutCurrencySymbolAndComma(currencyCode, discountedPriceCents)}
           </div>
@@ -718,6 +764,11 @@ export const ConfigurationSelector = React.forwardRef<
                 status={option.status}
                 discount={discount}
                 recurrence={selection.recurrence}
+                fixedDurationMonths={
+                  selection.recurrence
+                    ? (option.recurrence_price_values?.[selection.recurrence]?.fixed_duration_months ?? null)
+                    : null
+                }
                 product={product}
                 hidePrice={hidePrices}
               />

@@ -34,8 +34,8 @@ class Purchase::BaseService
       charge_occurrence_count =
         if purchase.is_installment_payment
           purchase.link.installment_plan.number_of_installments
-        elsif purchase.link.duration_in_months.present?
-          purchase.link.duration_in_months / BasePrice::Recurrence.number_of_months_in_recurrence(purchase.price.recurrence)
+        else
+          calculate_tier_specific_charge_occurrence_count
         end
 
       subscription = purchase.link.subscriptions.build(
@@ -101,5 +101,23 @@ class Purchase::BaseService
         purchase.mark_preorder_authorization_failed
         preorder&.mark_authorization_failed!
       end
+    end
+    private
+
+    def calculate_tier_specific_charge_occurrence_count
+      if purchase.tier && purchase.link.is_tiered_membership?
+        if (vp = purchase.tier.variant_price_for_recurrence(purchase.price.recurrence))&.has_fixed_duration?
+          return vp.charge_occurrence_count
+        end
+      end
+
+      return purchase.price.charge_occurrence_count if purchase.price&.has_fixed_duration?
+
+      if purchase.link.duration_in_months.present?
+        months = BasePrice::Recurrence.number_of_months_in_recurrence(purchase.price.recurrence)
+        return purchase.link.duration_in_months / months if months
+      end
+
+      nil
     end
 end

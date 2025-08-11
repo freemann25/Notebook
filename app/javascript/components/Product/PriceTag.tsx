@@ -5,7 +5,7 @@ import {
   formatPriceCentsWithCurrencySymbol,
   formatPriceCentsWithoutCurrencySymbolAndComma,
 } from "$app/utils/currency";
-import { formatRecurrenceWithDuration, RecurrenceId } from "$app/utils/recurringPricing";
+import { formatRecurrenceWithDuration, formatFixedDurationPricing, RecurrenceId } from "$app/utils/recurringPricing";
 
 type Props = {
   url?: string;
@@ -18,10 +18,40 @@ type Props = {
         duration_in_months: number | null;
       }
     | undefined;
+  fixedDurationMonths?: number | null;
   isPayWhatYouWant: boolean;
   isSalesLimited: boolean;
   creatorName?: string | undefined;
   tooltipPosition?: "top" | "right";
+};
+
+const getRecurrenceLabel = (
+  recurrence: { id: RecurrenceId; duration_in_months: number | null } | undefined,
+  fixedDurationMonths: number | null | undefined,
+) => {
+  if (!recurrence) return null;
+
+  if (fixedDurationMonths) {
+    return formatFixedDurationPricing(fixedDurationMonths);
+  }
+  return formatRecurrenceWithDuration(recurrence.id, recurrence.duration_in_months);
+};
+
+const getRecurrenceSuffix = (recurrence: RecurrenceId) => {
+  switch (recurrence) {
+    case "monthly":
+      return "/month";
+    case "yearly":
+      return "/year";
+    case "quarterly":
+      return "/quarter";
+    case "biannually":
+      return "/6 months";
+    case "every_two_years":
+      return "/2 years";
+    default:
+      return "";
+  }
 };
 
 export const PriceTag = ({
@@ -30,6 +60,7 @@ export const PriceTag = ({
   oldPrice,
   price,
   recurrence,
+  fixedDurationMonths,
   isPayWhatYouWant,
   isSalesLimited,
   creatorName,
@@ -37,23 +68,42 @@ export const PriceTag = ({
 }: Props) => {
   const formattedAmount = formatPriceCentsWithCurrencySymbol(currencyCode, price, { symbolFormat: "long" });
 
-  const recurrenceLabel = recurrence
-    ? formatRecurrenceWithDuration(recurrence.id, recurrence.duration_in_months)
-    : null;
+  const recurrenceLabel = getRecurrenceLabel(recurrence, fixedDurationMonths);
 
   // Should match CurrencyHelper#product_card_formatted_price
-  const priceTag = (
-    <>
-      {oldPrice != null ? (
+  const priceTag = (() => {
+    if (fixedDurationMonths && recurrence) {
+      // For fixed duration: "6-month plan at $10/month"
+      const recurrenceSuffix = getRecurrenceSuffix(recurrence.id);
+
+      return (
         <>
-          <s>{formatPriceCentsWithCurrencySymbol(currencyCode, oldPrice, { symbolFormat: "long" })}</s>{" "}
+          {oldPrice != null ? (
+            <>
+              <s>{formatPriceCentsWithCurrencySymbol(currencyCode, oldPrice, { symbolFormat: "long" })}</s>{" "}
+            </>
+          ) : null}
+          {recurrenceLabel} {formattedAmount}
+          {recurrenceSuffix}
+          {isPayWhatYouWant ? "+" : null}
         </>
-      ) : null}
-      {formattedAmount}
-      {isPayWhatYouWant ? "+" : null}
-      {recurrenceLabel ? ` ${recurrenceLabel}` : null}
-    </>
-  );
+      );
+    }
+
+    // Regular format: "$10 a month"
+    return (
+      <>
+        {oldPrice != null ? (
+          <>
+            <s>{formatPriceCentsWithCurrencySymbol(currencyCode, oldPrice, { symbolFormat: "long" })}</s>{" "}
+          </>
+        ) : null}
+        {formattedAmount}
+        {isPayWhatYouWant ? "+" : null}
+        {recurrenceLabel ? ` ${recurrenceLabel}` : null}
+      </>
+    );
+  })();
   const tooltipUid = React.useId();
 
   return (
