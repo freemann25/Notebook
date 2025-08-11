@@ -8,6 +8,7 @@ import { ResponseError, request, assertResponseError } from "$app/utils/request"
 import { register } from "$app/utils/serverComponentUtil";
 
 import { Button } from "$app/components/Button";
+import { Icon } from "$app/components/Icons";
 import { Modal } from "$app/components/Modal";
 import { NumberInput } from "$app/components/NumberInput";
 import { showAlert } from "$app/components/server-components/Alert";
@@ -15,6 +16,11 @@ import { ToggleSettingRow } from "$app/components/SettingRow";
 import { Layout } from "$app/components/Settings/Layout";
 import { TagInput } from "$app/components/TagInput";
 import { Toggle } from "$app/components/Toggle";
+
+type ReplyToEmail = {
+  email: string;
+  product_ids: string[];
+};
 
 type Props = {
   settings_pages: SettingPage[];
@@ -54,7 +60,109 @@ type Props = {
       fine_print_enabled: boolean;
       fine_print: string | null;
     };
+    reply_to_emails: ReplyToEmail[];
   };
+};
+
+type UserSettings = Props["user"] & {
+  email: string;
+  support_email: string;
+};
+
+const AddReplyToEmailButton = ({ addNewReplyToEmail }: { addNewReplyToEmail: () => void }) => (
+  <Button color="primary" onClick={() => addNewReplyToEmail()}>
+    <Icon name="plus" />
+    Add a product specific email
+  </Button>
+);
+
+const ReplyToEmailRow = ({
+  idx,
+  replyToEmail,
+  userSettings,
+  updateUserSettings,
+}: {
+  idx: number;
+  replyToEmail: ReplyToEmail;
+  userSettings: UserSettings;
+  updateUserSettings: (user: UserSettings) => void;
+}) => {
+  const uid = React.useId();
+  const [expanded, setExpanded] = React.useState(!replyToEmail.email); // Expand newly added rows
+  const updateReplyToEmail = (update: Partial<ReplyToEmail>) => {
+    updateUserSettings({
+      ...userSettings,
+      reply_to_emails: [
+        ...userSettings.reply_to_emails.slice(0, idx),
+        { ...replyToEmail, ...update },
+        ...userSettings.reply_to_emails.slice(idx + 1),
+      ],
+    });
+  };
+  const tagList = React.useMemo(() => {
+    const otherEmails = userSettings.reply_to_emails.filter((_value, index) => index !== idx);
+
+    const unavailableProductIds = otherEmails.map(({ product_ids }) => product_ids).flat();
+
+    return userSettings.products
+      .filter(({ id }) => !unavailableProductIds.includes(id))
+      .map(({ id, name }) => ({ id, label: name }));
+  }, [userSettings.products, userSettings.reply_to_emails, idx]);
+
+  return (
+    <div role="listitem">
+      <div className="content">
+        <Icon name="envelope-fill" className="type-icon" />
+        <div className="ml-1">
+          <h4>{replyToEmail.email || "No email set"}</h4>
+          <span>
+            {replyToEmail.product_ids.length} {replyToEmail.product_ids.length === 1 ? "product" : "products"}
+          </span>
+        </div>
+      </div>
+      <div className="actions">
+        <Button onClick={() => setExpanded((prevExpanded) => !prevExpanded)} aria-label="Edit email">
+          {expanded ? <Icon name="outline-cheveron-up" /> : <Icon name="outline-cheveron-down" />}
+        </Button>
+        <Button
+          onClick={() =>
+            updateUserSettings({
+              ...userSettings,
+              reply_to_emails: userSettings.reply_to_emails.filter((_value, index) => index !== idx),
+            })
+          }
+          aria-label="Delete email"
+        >
+          <Icon name="trash2" />
+        </Button>
+      </div>
+      {expanded ? (
+        <div className="paragraphs">
+          <fieldset>
+            <label htmlFor={`${uid}email`}>Email</label>
+            <input
+              id={`${uid}email`}
+              type="email"
+              value={replyToEmail.email}
+              onChange={(evt) => updateReplyToEmail({ email: evt.target.value })}
+            />
+            <small>This reply-to email will appear on receipts for selected products.</small>
+          </fieldset>
+          <fieldset>
+            <legend>
+              <label htmlFor={`${uid}-products`}>Products</label>
+            </legend>
+            <TagInput
+              inputId={`${uid}-products`}
+              tagIds={replyToEmail.product_ids}
+              tagList={tagList}
+              onChangeTagIds={(productIds) => updateReplyToEmail({ product_ids: productIds })}
+            />
+          </fieldset>
+        </div>
+      ) : null}
+    </div>
+  );
 };
 
 const MainPage = (props: Props) => {
@@ -71,6 +179,12 @@ const MainPage = (props: Props) => {
   });
   const updateUserSettings = (settings: Partial<typeof userSettings>) =>
     setUserSettings((prev) => ({ ...prev, ...settings }));
+
+  const addNewReplyToEmail = React.useCallback(() => {
+    updateUserSettings({
+      reply_to_emails: [...userSettings.reply_to_emails, { email: "", product_ids: [] }],
+    });
+  }, [userSettings]);
 
   const [isResendingConfirmationEmail, setIsResendingConfirmationEmail] = React.useState(false);
   const [resentConfirmationEmail, setResentConfirmationEmail] = React.useState(false);
@@ -115,7 +229,15 @@ const MainPage = (props: Props) => {
         url: Routes.settings_main_path(),
         method: "PUT",
         accept: "json",
-        data: { user: userSettings },
+        data: {
+          user: {
+            ...userSettings,
+            reply_to_emails: userSettings.reply_to_emails.map((replyToEmail) => ({
+              email: replyToEmail.email,
+              product_ids: replyToEmail.product_ids,
+            })),
+          },
+        },
       });
       const responseData = cast<{ success: true } | { success: false; error_message: string }>(await response.json());
       if (responseData.success) {
@@ -311,6 +433,27 @@ const MainPage = (props: Props) => {
             />
             <small>This email is listed on the receipt of every sale.</small>
           </fieldset>
+          {userSettings.reply_to_emails.length ? (
+            <>
+              <div className="rows" role="list">
+                {userSettings.reply_to_emails.map((reply_to_email, idx) => (
+                  <ReplyToEmailRow
+                    key={idx}
+                    idx={idx}
+                    replyToEmail={reply_to_email}
+                    userSettings={userSettings}
+                    updateUserSettings={updateUserSettings}
+                  />
+                ))}
+              </div>
+              <AddReplyToEmailButton addNewReplyToEmail={addNewReplyToEmail} />
+            </>
+          ) : (
+            <div className="placeholder">
+              <AddReplyToEmailButton addNewReplyToEmail={addNewReplyToEmail} />
+              <div>Use a different reply-to email for specific products.</div>
+            </div>
+          )}
         </section>
         {props.user.seller_refund_policy.enabled ? (
           <section>
